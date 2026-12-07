@@ -139,7 +139,7 @@ class DAPDebugger:
 
     async def attach(
         self, source_file: str | None = None, map_file: str | None = None,
-        stop: bool = True,
+        stop: bool = False,
     ) -> dict[str, Any]:
         """Attach to an already-running debuggee (e.g. a live emulator).
 

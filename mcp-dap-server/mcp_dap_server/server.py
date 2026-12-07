@@ -69,7 +69,7 @@ async def list_tools() -> list[Tool]:
                 "properties": {
                     "source_file": {"type": "string", "description": "Optional source file for source-level debugging"},
                     "map_file": {"type": "string", "description": "Optional .srcmap file for symbols"},
-                    "stop": {"type": "boolean", "default": True, "description": "Pause the target after attaching so it can be inspected"},
+                    "stop": {"type": "boolean", "default": False, "description": "Pause the target after attaching so it can be inspected. Default false: a live machine keeps running (Ronny, 2026-12-07)."},
                 },
             },
         ),
@@ -512,7 +512,7 @@ async def _dispatch(name: str, args: dict) -> dict | list:
             return await debugger.attach(
                 source_file=args.get("source_file"),
                 map_file=args.get("map_file"),
-                stop=args.get("stop", True),
+                stop=args.get("stop", False),
             )
         case "debug_disconnect":
             return await debugger.disconnect(terminate=args.get("terminate"))
