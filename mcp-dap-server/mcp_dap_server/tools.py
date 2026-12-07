@@ -150,6 +150,10 @@ class DAPDebugger:
             args["sourceFile"] = source_file
         if map_file:
             args["mapFile"] = map_file
+        # Tell the target itself whether to stop. Without this the emulator uses its own default,
+        # which is to pause on attach, so stop=False still froze a running machine (seen on
+        # RetroCore D102, 2026-12-07). RetroCore reads "stop" (or "stopOnEntry") here.
+        args["stop"] = stop
 
         response = await self.conn.send_request("attach", args)
         err = self._check_response(response)
