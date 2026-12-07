@@ -24,6 +24,10 @@ class DAPDebugger:
         self.program: str = ""
         self.capabilities: dict[str, Any] = {}
         self.debugger_state: str = "disconnected"
+        # True after launch, False after attach. Decides what disconnect does when the caller
+        # does not say: a launched program is ended, an attached (already running) machine is
+        # left running, as the DAP specification says for terminateDebuggee.
+        self._launched: bool = False
         # Breakpoint state: source_path -> list of {line, condition?, hit_condition?, log_message?}
         self._source_breakpoints: dict[str, list[dict[str, Any]]] = {}
         # Instruction breakpoints: list of {address, condition?, hit_condition?}
@@ -119,6 +123,7 @@ class DAPDebugger:
         cfg_resp = await self.conn.send_request("configurationDone")
         self._check_response(cfg_resp)
 
+        self._launched = True
         self.debugger_state = "running"
 
         # If stop_on_entry, wait for stopped event
@@ -164,6 +169,7 @@ class DAPDebugger:
         cfg_resp = await self.conn.send_request("configurationDone")
         self._check_response(cfg_resp)
 
+        self._launched = False
         self.debugger_state = "running"
 
         stopped = False
@@ -182,8 +188,15 @@ class DAPDebugger:
 
         return {"status": "attached", "stopped": stopped, "state": self.debugger_state}
 
-    async def disconnect(self, terminate: bool = True) -> dict[str, Any]:
-        """Disconnect from the DAP server."""
+    async def disconnect(self, terminate: bool | None = None) -> dict[str, Any]:
+        """Disconnect from the DAP server.
+
+        terminate None = end the program only if this session launched it. It used to default to
+        True, which told an emulator we had ATTACHED to (a live RetroCore machine) to stay stopped
+        after the debugger left; the user then had to type cont at its console (D102, 2026-12-07).
+        """
+        if terminate is None:
+            terminate = self._launched
         if not self.conn.connected:
             return {"status": "already disconnected"}
 

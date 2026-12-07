@@ -79,7 +79,7 @@ async def list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "terminate": {"type": "boolean", "default": True, "description": "Terminate the debuggee"},
+                    "terminate": {"type": "boolean", "description": "Terminate the debuggee. Leave out: a launched program is ended, an attached machine is left running."},
                 },
             },
         ),
@@ -515,7 +515,7 @@ async def _dispatch(name: str, args: dict) -> dict | list:
                 stop=args.get("stop", True),
             )
         case "debug_disconnect":
-            return await debugger.disconnect(terminate=args.get("terminate", True))
+            return await debugger.disconnect(terminate=args.get("terminate"))
         case "debug_status":
             return await debugger.status()
 
