@@ -76,6 +76,15 @@ int dap_transport_start(DAPTransport* transport);
 int dap_transport_stop(DAPTransport* transport);
 
 /**
+ * @brief Close the client socket of a server transport; the listening socket stays open
+ *
+ * @param transport Transport instance (server side, started)
+ * @return int 0 on success (also when no client was connected), -1 when the transport
+ *         is not listening
+ */
+int dap_transport_close_client(DAPTransport* transport);
+
+/**
  * @brief Free the transport
  * 
  * @param transport Transport instance

@@ -321,6 +321,30 @@ int dap_transport_is_connected(DAPTransport *transport)
     return transport->client_fd >= 0;
 }
 
+/// @brief Close the client socket only; the listening socket stays open, so a client
+/// already waiting in its queue is the next one accepted (nd100x BUGS T3)
+/// @param transport Transport instance
+/// @return 0 on success, -1 when the transport is not listening
+int dap_transport_close_client(DAPTransport *transport)
+{
+    if (!transport)
+    {
+        dap_error_set(DAP_ERROR_INVALID_ARG, "Invalid transport");
+        return -1;
+    }
+    if (transport->listen_fd < 0)
+    {
+        dap_error_set(DAP_ERROR_TRANSPORT, "Transport not started");
+        return -1;
+    }
+    if (transport->client_fd >= 0)
+    {
+        dap_socket_close(transport->client_fd);
+        transport->client_fd = DAP_INVALID_SOCKET;
+    }
+    return 0;
+}
+
 /// @brief Stop the transport layer
 /// @param transport Transport instance
 /// @return 0 on success, -1 on failure

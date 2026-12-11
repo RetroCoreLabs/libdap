@@ -172,6 +172,12 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_link_libraries(test_server_context PRIVATE dap_objects ${CJSON_LINK_LIBS} Threads::Threads)
     target_include_directories(test_server_context PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/libdap/include)
     add_test(NAME server_context_tests COMMAND test_server_context)
+    if(NOT WIN32)
+        add_executable(test_transport_reconnect tests/test_transport_reconnect.c)
+        target_link_libraries(test_transport_reconnect PRIVATE dap_objects ${CJSON_LINK_LIBS} Threads::Threads)
+        target_include_directories(test_transport_reconnect PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/libdap/include)
+        add_test(NAME transport_reconnect_tests COMMAND test_transport_reconnect)
+    endif()
 endif()
 
 # Install rules

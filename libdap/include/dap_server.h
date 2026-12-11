@@ -832,6 +832,19 @@ int dap_server_start(DAPServer *server);
 int dap_server_stop(DAPServer *server);
 
 /**
+ * @brief End the current client and go on listening for the next one
+ *
+ * Closes the client socket only. The listening socket stays open, so a client that
+ * connected while this one was being ended is the next one accepted. Stopping and
+ * starting the server instead closes the listening socket, and the kernel answers a
+ * client waiting in its queue with a reset ("Connection reset by peer").
+ *
+ * @param server Server instance (transport started)
+ * @return 0 on success, -1 when the server or its transport is not started
+ */
+int dap_server_end_client(DAPServer *server);
+
+/**
  * @brief Handle an incoming DAP request string
  * @param server Server instance
  * @param request JSON request string

@@ -157,6 +157,32 @@ int dap_server_stop(DAPServer *server)
 }
 
 /**
+ * @brief End the current client and go on listening for the next one
+ *
+ * Only the client socket is closed. Closing the listening socket as well (stop, then
+ * start) made the kernel reset a client that had connected in between: nd100x BUGS T3,
+ * tests/test_transport_reconnect.c.
+ *
+ * @param server Server instance
+ * @return int 0 on success, -1 on error
+ */
+int dap_server_end_client(DAPServer *server)
+{
+    if (!server || !server->transport)
+    {
+        dap_error_set(DAP_ERROR_INVALID_ARG, "Invalid server");
+        return -1;
+    }
+    if (dap_transport_close_client(server->transport) < 0)
+    {
+        dap_error_set(DAP_ERROR_TRANSPORT, "Failed to close the client");
+        return -1;
+    }
+    server->is_running = true;
+    return 0;
+}
+
+/**
  * @brief Clean up resources used by a DAP server
  * @param server Server instance
  */
