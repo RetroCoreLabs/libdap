@@ -425,18 +425,21 @@ class DAPDebugger:
         lines: list[int],
         conditions: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Set breakpoints for a source file (merges with existing)."""
+        """Set the breakpoints of one source file: the list REPLACES that file's breakpoints.
+
+        DAP spec, SetBreakpointsRequest: "Sets multiple breakpoints for a single source and
+        clears all previous breakpoints in that source. To clear all breakpoint for a source,
+        specify an empty array." Changed 2026-12-12: this used to MERGE the new lines into the
+        old list, so a breakpoint could never be removed. To remove one, send the list without it.
+        """
         self._check_connected()
 
-        # Merge with existing breakpoints for this source
-        existing = {bp["line"]: bp for bp in self._source_breakpoints.get(source, [])}
+        bp_list: list[dict[str, Any]] = []
         for i, line in enumerate(lines):
             bp: dict[str, Any] = {"line": line}
             if conditions and i < len(conditions) and conditions[i]:
                 bp["condition"] = conditions[i]
-            existing[line] = bp
-
-        bp_list = list(existing.values())
+            bp_list.append(bp)
         self._source_breakpoints[source] = bp_list
 
         # DAP setBreakpoints replaces all for this source
@@ -466,18 +469,23 @@ class DAPDebugger:
         addresses: list[str],
         conditions: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Set instruction breakpoints."""
+        """Set the instruction breakpoints: the list REPLACES all of them.
+
+        DAP spec, SetInstructionBreakpointsRequest: "Replaces all existing instruction
+        breakpoints ... To clear all instruction breakpoints, specify an empty array."
+        Changed 2026-12-12: this used to MERGE by address, so a breakpoint could never be
+        removed (measured on nd100x: one address sent, two came back armed). To remove one,
+        send the list without it; an empty list clears all.
+        """
         self._check_connected()
 
-        # Merge with existing
-        existing = {bp["address"]: bp for bp in self._instruction_breakpoints}
+        new_list: list[dict[str, Any]] = []
         for i, addr in enumerate(addresses):
             bp: dict[str, Any] = {"address": addr}
             if conditions and i < len(conditions) and conditions[i]:
                 bp["condition"] = conditions[i]
-            existing[addr] = bp
-
-        self._instruction_breakpoints = list(existing.values())
+            new_list.append(bp)
+        self._instruction_breakpoints = new_list
 
         dap_bps = []
         for bp in self._instruction_breakpoints:
@@ -536,7 +544,11 @@ class DAPDebugger:
                     bp["condition"] = conditions[i]
                 dap_bps.append(bp)
 
-        if not dap_bps:
+        # DAP spec, SetDataBreakpointsRequest: "Replaces all existing data breakpoints ... To
+        # clear all data breakpoints, specify an empty array." An empty `variables` list is
+        # therefore a CLEAR and is sent (changed 2026-12-12; it used to be refused, so data
+        # breakpoints could never be cleared). Names that resolve to nothing are still an error.
+        if not dap_bps and variables:
             return {"error": True, "message": "No valid data breakpoints could be set"}
 
         response = await self.conn.send_request("setDataBreakpoints", {

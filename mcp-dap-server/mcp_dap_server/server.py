@@ -144,7 +144,7 @@ async def list_tools() -> list[Tool]:
         # Breakpoints
         Tool(
             name="debug_set_breakpoints",
-            description="Set source breakpoints for a file. Merges with existing breakpoints for that file.",
+            description="Set the source breakpoints of a file. The list REPLACES that file's breakpoints (DAP rule): to remove one, send the list without it; an empty list clears the file.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -157,7 +157,7 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="debug_set_instruction_breakpoints",
-            description="Set breakpoints at specific memory addresses.",
+            description="Set the instruction breakpoints. The list REPLACES all of them (DAP rule): send the full list you want armed; to remove one, send the list without it; an empty list clears all.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -170,7 +170,8 @@ async def list_tools() -> list[Tool]:
         Tool(
             name="debug_set_data_breakpoints",
             description=(
-                "Set data breakpoints (watchpoints). Watches memory addresses OR CPU registers: "
+                "Set data breakpoints (watchpoints). The list REPLACES all data breakpoints (DAP rule): "
+                "send the full list; an empty list clears all. Watches memory addresses OR CPU registers: "
                 "pass a register name (e.g. 'USP') to break on a register, with an optional "
                 "per-variable condition supporting value and bit forms (e.g. '== 0x50000204', "
                 "'bit 27 -> 1'). For a single register, debug_watch_register is simpler. "
