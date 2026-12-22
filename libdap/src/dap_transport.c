@@ -575,7 +575,7 @@ int try_receive_message(DAPTransport *transport, char *buf, int maxlen, bool rea
              * that, and dap_server_run() tells "no data yet" (EAGAIN) from "the client is
              * gone" by errno alone: an EAGAIN left by an earlier accept() wait made the
              * server keep the dead client forever and never take the next one (nd100x
-             * BUGS D11). Say it plainly. */
+             * BUGS D1). Say it plainly. */
             errno = ECONNRESET;
             return -1;
         }

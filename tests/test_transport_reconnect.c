@@ -133,7 +133,7 @@ int main(void)
     /* The second client closes its own side. The server must see the client as gone even
      * when errno still holds EAGAIN from an earlier wait: recv() gives 0 at the end of the
      * line and sets no errno, and dap_server_run() read the old EAGAIN as "no data yet",
-     * so it kept the dead client forever and never accepted the next one (nd100x BUGS D11:
+     * so it kept the dead client forever and never accepted the next one (nd100x BUGS D1:
      * after a client left, the next client's initialize was never answered). */
     /* Read all the server wrote first: a socket closed with unread data sends a reset,
      * which the server does see; the orderly close (FIN) is the case that was missed. */
