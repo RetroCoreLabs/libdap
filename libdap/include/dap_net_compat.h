@@ -67,6 +67,9 @@ typedef WSAPOLLFD  dap_pollfd_t;   /* WSAPoll's struct; same layout as pollfd */
 #define DAP_LEN(n)          ((int)(n))
 #define DAP_SOCKOPT(p)      ((const char*)(p))
 
+/* Flags for send(): Winsock raises no SIGPIPE, so none are needed. */
+#define DAP_SEND_FLAGS      0
+
 /* Socket error codes. Winsock's live in a different namespace from errno. */
 #define DAP_EINTR           WSAEINTR
 #define DAP_EAGAIN          WSAEWOULDBLOCK
@@ -107,6 +110,17 @@ typedef struct pollfd dap_pollfd_t;
 #define DAP_CBUF(p)         (p)
 #define DAP_LEN(n)          ((size_t)(n))
 #define DAP_SOCKOPT(p)      ((const void*)(p))
+
+/* Flags for send(). A write to a client that has closed its socket raises SIGPIPE, whose
+ * default action ends the whole program; with MSG_NOSIGNAL the write gives EPIPE instead
+ * and the server goes on to the next client (nd100x BUGS D1: nd100x died with signal 13).
+ * Where there is no MSG_NOSIGNAL (macOS) the accepted socket gets SO_NOSIGPIPE instead,
+ * in dap_transport_accept(). */
+#ifdef MSG_NOSIGNAL
+#define DAP_SEND_FLAGS      MSG_NOSIGNAL
+#else
+#define DAP_SEND_FLAGS      0
+#endif
 
 #define DAP_EINTR           EINTR
 #define DAP_EAGAIN          EAGAIN

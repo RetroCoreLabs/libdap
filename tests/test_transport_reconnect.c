@@ -146,6 +146,15 @@ int main(void)
     errno = EAGAIN;
     CHECK(dap_server_run(server) == 0, "the server loop runs once");
     CHECK(!server->is_running, "a client that closed its side is seen as gone");
+
+    /* Writing to that closed client must give an error, not end the process. The first write
+     * gets a reset back, the next one raised SIGPIPE, whose default action killed the whole
+     * program (nd100x died with signal 13 when it sent its last events after a client had
+     * gone: BUGS D1). */
+    (void)dap_transport_send(server->transport, "{\"x\":2}");
+    usleep(20000);
+    CHECK(dap_transport_send(server->transport, "{\"x\":3}") != 0, "a write to a gone client is an error");
+    CHECK(1, "the process is still alive after writing to a gone client");
     CHECK(dap_server_end_client(server) == 0, "the second client is ended");
     dap_server_stop(server);
     dap_server_free(server);

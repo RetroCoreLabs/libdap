@@ -287,6 +287,13 @@ int dap_transport_accept(DAPTransport *transport)
     }
 
     transport->client_fd = client_fd;
+#if !defined(_WIN32) && !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+    /* no MSG_NOSIGNAL here: a write to a gone client must not raise SIGPIPE (dap_net_compat.h) */
+    {
+        int on = 1;
+        (void)setsockopt(DAP_SOCK(client_fd), SOL_SOCKET, SO_NOSIGPIPE, DAP_SOCKOPT(&on), sizeof(on));
+    }
+#endif
 
     // Convert IP address to string safely
     char ip_str[INET_ADDRSTRLEN];
@@ -439,7 +446,7 @@ int dap_transport_send(DAPTransport *transport, const char *message)
     while (remaining > 0)
     {
         dap_ssize_t sent = send(DAP_SOCK(transport->client_fd), DAP_CBUF(curr_ptr),
-                                DAP_LEN(remaining), 0);
+                                DAP_LEN(remaining), DAP_SEND_FLAGS);
         if (sent <= 0)
         {
             int e = dap_socket_errno();
@@ -468,7 +475,7 @@ int dap_transport_send(DAPTransport *transport, const char *message)
     while (remaining > 0)
     {
         dap_ssize_t sent = send(DAP_SOCK(transport->client_fd), DAP_CBUF(curr_ptr),
-                                DAP_LEN(remaining), 0);
+                                DAP_LEN(remaining), DAP_SEND_FLAGS);
         if (sent <= 0)
         {
             int e = dap_socket_errno();
@@ -499,7 +506,7 @@ int dap_transport_send(DAPTransport *transport, const char *message)
 
         // Force a small write to trigger immediate flush
         char flush_byte = 0;
-        send(DAP_SOCK(transport->client_fd), DAP_CBUF(&flush_byte), 0, 0);
+        send(DAP_SOCK(transport->client_fd), DAP_CBUF(&flush_byte), 0, DAP_SEND_FLAGS);
 
         DEBUG_LOG_CHECK(transport, "Socket flush completed");
     }
