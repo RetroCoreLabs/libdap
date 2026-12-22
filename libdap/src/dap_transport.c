@@ -569,7 +569,17 @@ int try_receive_message(DAPTransport *transport, char *buf, int maxlen, bool rea
     while (true)
     {
         dap_ssize_t rcvcnt = recv(DAP_SOCK(transport->client_fd), DAP_BUF(smallbuf), 1, 0);
-        if (rcvcnt <= 0)
+        if (rcvcnt == 0)
+        {
+            /* The client closed its side (an orderly close). recv() sets no errno for
+             * that, and dap_server_run() tells "no data yet" (EAGAIN) from "the client is
+             * gone" by errno alone: an EAGAIN left by an earlier accept() wait made the
+             * server keep the dead client forever and never take the next one (nd100x
+             * BUGS D11). Say it plainly. */
+            errno = ECONNRESET;
+            return -1;
+        }
+        if (rcvcnt < 0)
         {
             return -1;
         }
