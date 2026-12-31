@@ -29,6 +29,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <unistd.h>
 /* All the socket headers that used to be listed here individually - netdb,
  * sys/socket, sys/un, netinet/in, netinet/tcp, arpa/inet, unistd, fcntl,
  * sys/select, sys/time - are POSIX-only. dap_net_compat.h pulls in the right
@@ -69,6 +72,10 @@
         }                                                                  \
     } while (0)
 
+static struct DAPWriter *writer_create(void);
+static int writer_start(DAPTransport *transport, dap_socket_t fd);
+static void writer_end(DAPTransport *transport);
+
 DAPTransport *dap_transport_create(const DAPTransportConfig *config)
 {
     if (!config)
@@ -90,6 +97,13 @@ DAPTransport *dap_transport_create(const DAPTransportConfig *config)
     transport->client_fd = DAP_INVALID_SOCKET;
     transport->is_server = true;
     transport->debuglog = false; // Initialize debuglog to false by default
+    transport->writer = writer_create();
+    if (!transport->writer)
+    {
+        free(transport);
+        dap_error_set(DAP_ERROR_MEMORY, "Failed to allocate the queue to the client");
+        return NULL;
+    }
 
     return transport;
 }
@@ -286,6 +300,12 @@ int dap_transport_accept(DAPTransport *transport)
         return -1;
     }
 
+    if (writer_start(transport, client_fd) != 0)
+    {
+        dap_socket_close(client_fd);
+        dap_error_set(DAP_ERROR_TRANSPORT, "Failed to start the thread that sends to the client");
+        return -1;
+    }
     transport->client_fd = client_fd;
 #if !defined(_WIN32) && !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
     /* no MSG_NOSIGNAL here: a write to a gone client must not raise SIGPIPE (dap_net_compat.h) */
@@ -346,6 +366,7 @@ int dap_transport_close_client(DAPTransport *transport)
     }
     if (transport->client_fd >= 0)
     {
+        writer_end(transport); // first what is still queued, and no send on a closed socket
         dap_socket_close(transport->client_fd);
         transport->client_fd = DAP_INVALID_SOCKET;
     }
@@ -365,6 +386,7 @@ int dap_transport_stop(DAPTransport *transport)
 
     if (transport->client_fd >= 0)
     {
+        writer_end(transport); // first what is still queued, and no send on a closed socket
         dap_socket_close(transport->client_fd);
         transport->client_fd = DAP_INVALID_SOCKET;
     }
@@ -381,13 +403,234 @@ int dap_transport_stop(DAPTransport *transport)
     return 0;
 }
 
-void dap_transport_free(DAPTransport *transport)
-{
-    if (!transport)
-        return;
+/********************************** THE QUEUE TO THE CLIENT **********************************/
 
-    dap_transport_stop(transport);
-    free(transport);
+/* How long the end of a client waits for the messages still in the queue: this long without one byte
+ * less in it, and never longer than the second time. */
+#define DRAIN_STILL_MS 1000
+#define DRAIN_MAX_MS   5000
+
+typedef struct DAPQueued
+{
+    struct DAPQueued *next;
+    size_t length;
+    char text[]; /* ends with a 0 */
+} DAPQueued;
+
+/* All fields are guarded by the lock, but for the socket, which the thread alone uses for sending
+ * while it runs. */
+struct DAPWriter
+{
+    pthread_mutex_t lock;
+    pthread_cond_t changed; /* a message came, a message has gone, or the end is asked for */
+    pthread_t thread;
+    bool running;           /* the thread is started and not joined yet */
+    bool ending;            /* the thread ends when the queue is empty */
+    bool stop_now;          /* the thread ends, whatever is in the queue */
+    bool failed;            /* a send has failed: the client is gone */
+    dap_socket_t fd;
+    DAPQueued *first;
+    DAPQueued *last;
+    size_t bytes;           /* in the queue, with the message that is being sent */
+    unsigned long left_out;
+};
+
+static int write_message(DAPTransport *transport, dap_socket_t fd, const char *message);
+
+/// @brief The thread that sends the queued messages to the client, in order
+static void *writer_thread(void *arg)
+{
+    DAPTransport *transport = arg;
+    struct DAPWriter *w = transport->writer;
+
+    pthread_mutex_lock(&w->lock);
+    while (!w->stop_now)
+    {
+        DAPQueued *m = w->first;
+        if (!m)
+        {
+            if (w->ending)
+            {
+                break;
+            }
+            pthread_cond_wait(&w->changed, &w->lock);
+            continue;
+        }
+        w->first = m->next;
+        if (!w->first)
+        {
+            w->last = NULL;
+        }
+        const bool send_it = !w->failed;
+        pthread_mutex_unlock(&w->lock);
+
+        /* here a client that does not read may hold this thread; nobody waits for the lock */
+        const int result = send_it ? write_message(transport, w->fd, m->text) : -1;
+
+        pthread_mutex_lock(&w->lock);
+        w->bytes -= m->length;
+        free(m);
+        if (result != 0)
+        {
+            w->failed = true;
+        }
+        pthread_cond_broadcast(&w->changed);
+    }
+    pthread_mutex_unlock(&w->lock);
+    return NULL;
+}
+
+/// @brief Make the queue; its lock lives as long as the transport
+static struct DAPWriter *writer_create(void)
+{
+    struct DAPWriter *w = calloc(1, sizeof(*w));
+    if (!w)
+    {
+        return NULL;
+    }
+    if (pthread_mutex_init(&w->lock, NULL) != 0)
+    {
+        free(w);
+        return NULL;
+    }
+    if (pthread_cond_init(&w->changed, NULL) != 0)
+    {
+        pthread_mutex_destroy(&w->lock);
+        free(w);
+        return NULL;
+    }
+    w->fd = DAP_INVALID_SOCKET;
+    return w;
+}
+
+/// @brief Start the thread for an accepted client
+static int writer_start(DAPTransport *transport, dap_socket_t fd)
+{
+    struct DAPWriter *w = transport->writer;
+    pthread_mutex_lock(&w->lock);
+    w->ending = false;
+    w->stop_now = false;
+    w->failed = false;
+    w->left_out = 0;
+    w->fd = fd;
+#ifndef _WIN32
+    /* the signals of the process are for its other threads */
+    sigset_t all, before;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &before);
+#endif
+    const int result = pthread_create(&w->thread, NULL, writer_thread, transport);
+#ifndef _WIN32
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+#endif
+    w->running = (result == 0);
+    pthread_mutex_unlock(&w->lock);
+    return result == 0 ? 0 : -1;
+}
+
+/// @brief Wait until the queue is empty, for as long as the client goes on reading
+static void writer_drain_locked(struct DAPWriter *w)
+{
+    size_t seen = w->bytes;
+    int still_ms = 0;
+    for (int total_ms = 0; total_ms < DRAIN_MAX_MS && still_ms < DRAIN_STILL_MS; total_ms += 10)
+    {
+        if (w->bytes == 0 || w->failed)
+        {
+            return;
+        }
+        /* a plain sleep: a timed wait would need the clock of the condition, which differs
+         * between the platforms */
+        pthread_mutex_unlock(&w->lock);
+        usleep(10000);
+        pthread_mutex_lock(&w->lock);
+        still_ms = (w->bytes == seen) ? still_ms + 10 : 0;
+        seen = w->bytes;
+    }
+}
+
+/// @brief End the thread: what is queued is sent first when the client still reads
+static void writer_end(DAPTransport *transport)
+{
+    struct DAPWriter *w = transport->writer;
+    if (!w)
+    {
+        return;
+    }
+    pthread_mutex_lock(&w->lock);
+    if (!w->running)
+    {
+        pthread_mutex_unlock(&w->lock);
+        return;
+    }
+    w->running = false; /* from here on no other caller joins it, and nothing is queued */
+    w->ending = true;
+    pthread_cond_broadcast(&w->changed);
+    writer_drain_locked(w);
+    if (w->bytes > 0)
+    {
+        /* the client does not read: a send that waits for it gives an error now */
+        w->stop_now = true;
+        shutdown(DAP_SOCK(w->fd), DAP_SHUT_RDWR);
+    }
+    pthread_mutex_unlock(&w->lock);
+    pthread_join(w->thread, NULL);
+
+    pthread_mutex_lock(&w->lock);
+    while (w->first)
+    {
+        DAPQueued *m = w->first;
+        w->first = m->next;
+        free(m);
+    }
+    w->last = NULL;
+    w->bytes = 0;
+    w->fd = DAP_INVALID_SOCKET;
+    pthread_mutex_unlock(&w->lock);
+}
+
+/// @brief Put a message at the end of the queue
+/// @param may_leave_out An output event: left out when the client is too far behind
+/// @return 0 queued, 1 left out, -1 the client is gone or there is no memory
+static int writer_put(struct DAPWriter *w, const char *message, bool may_leave_out)
+{
+    const size_t length = strlen(message);
+    pthread_mutex_lock(&w->lock);
+    if (!w->running || w->failed)
+    {
+        pthread_mutex_unlock(&w->lock);
+        dap_error_set(DAP_ERROR_TRANSPORT, "The client is gone");
+        return -1;
+    }
+    if (may_leave_out && w->bytes + length > DAP_QUEUE_OUTPUT_LIMIT)
+    {
+        w->left_out++;
+        pthread_mutex_unlock(&w->lock);
+        return 1;
+    }
+    DAPQueued *m = malloc(sizeof(*m) + length + 1);
+    if (!m)
+    {
+        pthread_mutex_unlock(&w->lock);
+        dap_error_set(DAP_ERROR_MEMORY, "Failed to queue a message");
+        return -1;
+    }
+    m->next = NULL;
+    m->length = length;
+    memcpy(m->text, message, length + 1);
+    if (w->last)
+    {
+        w->last->next = m;
+    }
+    else
+    {
+        w->first = m;
+    }
+    w->last = m;
+    w->bytes += length;
+    pthread_cond_broadcast(&w->changed);
+    pthread_mutex_unlock(&w->lock);
+    return 0;
 }
 
 int dap_transport_send(DAPTransport *transport, const char *message)
@@ -396,7 +639,72 @@ int dap_transport_send(DAPTransport *transport, const char *message)
     {
         return -1;
     }
+    if (transport->is_server)
+    {
+        return writer_put(transport->writer, message, false);
+    }
+    return write_message(transport, transport->client_fd, message);
+}
 
+int dap_transport_send_output(DAPTransport *transport, const char *message)
+{
+    if (!transport || !message)
+    {
+        return -1;
+    }
+    if (transport->is_server)
+    {
+        return writer_put(transport->writer, message, true);
+    }
+    return write_message(transport, transport->client_fd, message);
+}
+
+unsigned long dap_transport_take_left_out(DAPTransport *transport)
+{
+    if (!transport || !transport->writer)
+    {
+        return 0;
+    }
+    struct DAPWriter *w = transport->writer;
+    unsigned long n = 0;
+    pthread_mutex_lock(&w->lock);
+    if (w->bytes <= DAP_QUEUE_OUTPUT_LIMIT / 2)
+    {
+        n = w->left_out;
+        w->left_out = 0;
+    }
+    pthread_mutex_unlock(&w->lock);
+    return n;
+}
+
+bool dap_transport_is_full(DAPTransport *transport)
+{
+    if (!transport || !transport->writer)
+    {
+        return false;
+    }
+    pthread_mutex_lock(&transport->writer->lock);
+    const bool full = transport->writer->bytes > DAP_QUEUE_FULL;
+    pthread_mutex_unlock(&transport->writer->lock);
+    return full;
+}
+
+bool dap_transport_has_failed(DAPTransport *transport)
+{
+    if (!transport || !transport->writer)
+    {
+        return false;
+    }
+    pthread_mutex_lock(&transport->writer->lock);
+    const bool failed = transport->writer->failed;
+    pthread_mutex_unlock(&transport->writer->lock);
+    return failed;
+}
+
+/// @brief Write one message to a socket: the header and the text. Waits when the other side does not read.
+/// @return 0 on success, -1 when the other side is gone
+static int write_message(DAPTransport *transport, dap_socket_t fd, const char *message)
+{
     DEBUG_LOG_CHECK(transport, "Sending message - Length: %zu", strlen(message));
 
     // Format the message with header - ENSURE PROPER LINE ENDINGS
@@ -416,7 +724,7 @@ int dap_transport_send(DAPTransport *transport, const char *message)
     if (transport->config.type == DAP_TRANSPORT_TCP)
     {
         int flag = 1;
-        if (setsockopt(DAP_SOCK(transport->client_fd), IPPROTO_TCP, TCP_NODELAY,
+        if (setsockopt(DAP_SOCK(fd), IPPROTO_TCP, TCP_NODELAY,
                        DAP_SOCKOPT(&flag), sizeof(flag)) < 0)
         {
             DEBUG_LOG_CHECK(transport, "Failed to set TCP_NODELAY: %s",
@@ -445,7 +753,7 @@ int dap_transport_send(DAPTransport *transport, const char *message)
     // Send header
     while (remaining > 0)
     {
-        dap_ssize_t sent = send(DAP_SOCK(transport->client_fd), DAP_CBUF(curr_ptr),
+        dap_ssize_t sent = send(DAP_SOCK(fd), DAP_CBUF(curr_ptr),
                                 DAP_LEN(remaining), DAP_SEND_FLAGS);
         if (sent <= 0)
         {
@@ -474,7 +782,7 @@ int dap_transport_send(DAPTransport *transport, const char *message)
     // Send content
     while (remaining > 0)
     {
-        dap_ssize_t sent = send(DAP_SOCK(transport->client_fd), DAP_CBUF(curr_ptr),
+        dap_ssize_t sent = send(DAP_SOCK(fd), DAP_CBUF(curr_ptr),
                                 DAP_LEN(remaining), DAP_SEND_FLAGS);
         if (sent <= 0)
         {
@@ -498,20 +806,35 @@ int dap_transport_send(DAPTransport *transport, const char *message)
     if (transport->config.type == DAP_TRANSPORT_TCP)
     {
         int flag = 0;
-        setsockopt(DAP_SOCK(transport->client_fd), IPPROTO_TCP, TCP_NODELAY,
+        setsockopt(DAP_SOCK(fd), IPPROTO_TCP, TCP_NODELAY,
                    DAP_SOCKOPT(&flag), sizeof(flag));
         flag = 1;
-        setsockopt(DAP_SOCK(transport->client_fd), IPPROTO_TCP, TCP_NODELAY,
+        setsockopt(DAP_SOCK(fd), IPPROTO_TCP, TCP_NODELAY,
                    DAP_SOCKOPT(&flag), sizeof(flag));
 
         // Force a small write to trigger immediate flush
         char flush_byte = 0;
-        send(DAP_SOCK(transport->client_fd), DAP_CBUF(&flush_byte), 0, DAP_SEND_FLAGS);
+        send(DAP_SOCK(fd), DAP_CBUF(&flush_byte), 0, DAP_SEND_FLAGS);
 
         DEBUG_LOG_CHECK(transport, "Socket flush completed");
     }
 
     return 0;
+}
+
+void dap_transport_free(DAPTransport *transport)
+{
+    if (!transport)
+        return;
+
+    dap_transport_stop(transport);
+    if (transport->writer)
+    {
+        pthread_cond_destroy(&transport->writer->changed);
+        pthread_mutex_destroy(&transport->writer->lock);
+        free(transport->writer);
+    }
+    free(transport);
 }
 
 /**

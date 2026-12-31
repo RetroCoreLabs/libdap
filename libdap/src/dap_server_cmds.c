@@ -266,6 +266,8 @@ static int dap_server_execute_callback(DAPServer *server, DAPCommandType cmd)
 
     if (callback)
     {
+        server->refusal[0] = '\0';
+        server->stopped_event_sent = false;
         if (pre) {
             int pre_result = pre(server);          // Wait for the debugger to be ready
             if (pre_result < 0)
@@ -539,12 +541,15 @@ int handle_initialize(DAPServer *server, cJSON *args, DAPResponse *response)
         cJSON_AddBoolToObject(capabilities, server_capabilities[i].name, server_capabilities[i].supported);
     }
 
-    // Create and add exception filters
+    // Create and add exception filters: only when the implementation takes them, so that the client
+    // offers its user nothing that does nothing
+    const bool offer_filters = server->command_callbacks[DAP_CMD_SET_EXCEPTION_BREAKPOINTS] != NULL &&
+                               !server->hide_exception_filters;
     cJSON *exceptionFilters = cJSON_CreateArray();
     if (exceptionFilters)
     {
         // Add all defined exception filters
-        for (int i = 0; i < DAP_EXC_FILTER_COUNT; i++)
+        for (int i = 0; offer_filters && i < DAP_EXC_FILTER_COUNT; i++)
         {
             cJSON *filter = cJSON_CreateObject();
             if (filter)
@@ -863,13 +868,15 @@ int handle_set_instruction_breakpoints(DAPServer *server, cJSON *args, DAPRespon
     uint32_t *addresses = calloc(count, sizeof(uint32_t));
     int *offsets = calloc(count, sizeof(int));
     char **conditions = calloc(count, sizeof(char *));
+    char **hit_conditions = calloc(count, sizeof(char *));
     DAPBreakpoint *bp_results = calloc(count, sizeof(DAPBreakpoint));
 
-    if (!addresses || !offsets || !conditions || !bp_results)
+    if (!addresses || !offsets || !conditions || !hit_conditions || !bp_results)
     {
         free(addresses);
         free(offsets);
         free(conditions);
+        free(hit_conditions);
         free(bp_results);
         set_response_error(response, "Memory allocation failed");
         return -1;
@@ -902,6 +909,13 @@ int handle_set_instruction_breakpoints(DAPServer *server, cJSON *args, DAPRespon
             conditions[i] = strdup(cond->valuestring);
         }
 
+        // Optional: hitCondition
+        cJSON *hit = cJSON_GetObjectItem(bp, "hitCondition");
+        if (hit && cJSON_IsString(hit))
+        {
+            hit_conditions[i] = strdup(hit->valuestring);
+        }
+
         // Pre-fill result breakpoint
         bp_results[i].verified = true;
         bp_results[i].line = 0;
@@ -912,6 +926,7 @@ int handle_set_instruction_breakpoints(DAPServer *server, cJSON *args, DAPRespon
     server->current_command.context.instruction_breakpoint.addresses = addresses;
     server->current_command.context.instruction_breakpoint.offsets = offsets;
     server->current_command.context.instruction_breakpoint.conditions = conditions;
+    server->current_command.context.instruction_breakpoint.hit_conditions = hit_conditions;
     server->current_command.context.instruction_breakpoint.breakpoints = bp_results;
     server->current_command.context.instruction_breakpoint.breakpoint_count = count;
 
@@ -957,13 +972,16 @@ int handle_set_instruction_breakpoints(DAPServer *server, cJSON *args, DAPRespon
     for (int i = 0; i < count; i++)
     {
         free(conditions[i]);
+        free(hit_conditions[i]);
         free((void *)bp_results[i].message);
     }
     free(addresses);
     free(offsets);
     free(conditions);
+    free(hit_conditions);
     free(bp_results);
 
+    server->current_command.context.instruction_breakpoint.hit_conditions = NULL;
     server->current_command.context.instruction_breakpoint.addresses = NULL;
     server->current_command.context.instruction_breakpoint.offsets = NULL;
     server->current_command.context.instruction_breakpoint.conditions = NULL;
@@ -1531,7 +1549,8 @@ int handle_continue(DAPServer *server, cJSON *args, DAPResponse *response)
     if (callback_result < 0)
     {
         DAP_SERVER_DEBUG_LOG("Continue implementation callback failed");
-        set_response_error(response, "Continue implementation callback failed");
+        set_response_error(response, server->refusal[0] ? server->refusal
+                                                        : "Continue implementation callback failed");
         return -1;
     }
 
@@ -1580,7 +1599,7 @@ int handleStepCommand(const char *command, DAPServer *server, cJSON *args, DAPRe
 
     if (!server->debugger_state.has_stopped)
     {
-        set_response_error(response, "Debugger not stopped");
+        set_response_error(response, "Debugger not stopped: the program is running or has not started yet, pause it first");
         return -1;
     }
 
@@ -1645,7 +1664,8 @@ int handleStepCommand(const char *command, DAPServer *server, cJSON *args, DAPRe
     if (callback_result < 0)
     {
         DAP_SERVER_DEBUG_LOG("Callback failed");
-        set_response_error(response, "Step implementation callback failed");
+        set_response_error(response, server->refusal[0] ? server->refusal
+                                                        : "Step implementation callback failed");
         return -1;
     }
 
@@ -2030,6 +2050,7 @@ int handle_configuration_done(DAPServer *server, cJSON *args, DAPResponse *respo
 
     // Set the command type for the callback
     server->current_command.type = DAP_CMD_CONFIGURATION_DONE;
+    server->debugger_state.configuration_done = true; // a launch that comes after it may start at once
 
     // Call the implementation callback if registered
     int callback_result = dap_server_execute_callback(server, DAP_CMD_CONFIGURATION_DONE);
@@ -2607,6 +2628,10 @@ int handle_launch(DAPServer *server, cJSON *args, DAPResponse *response)
     if (callback_result < 0)
     {
         DAP_SERVER_DEBUG_LOG("Launch callback returned error: %d", callback_result);
+        if (server->refusal[0])
+        {
+            set_response_error(response, server->refusal);
+        }
         return -1;
     }
 
@@ -2625,8 +2650,9 @@ int handle_launch(DAPServer *server, cJSON *args, DAPResponse *response)
     {
         server->debugger_state.has_stopped = true;
         DAP_SERVER_DEBUG_LOG("Sending stopped event after launch response");
-        // Stopped at entry point (program start).
-        dap_server_send_stopped_event(server, "entry", NULL);
+        // Stopped at entry point (program start). dap_server_handle_request sends the event after the
+        // response; an implementation that has sent its own does not get a second one.
+        server->entry_stop_pending = !server->stopped_event_sent;
     }
     else
     {
@@ -2695,16 +2721,21 @@ int handle_attach(DAPServer *server, cJSON *args, DAPResponse *response)
     // The "radix" argument (ND emulators: the radix whole numbers are shown in), kept for the
     // implementation callback to read
     store_radix_argument(server, args);
+    // Taken as stopped unless the callback knows better: it sets has_stopped from the machine. Set
+    // before the callback, not after it: a machine that runs on would otherwise be shown as stopped,
+    // so that a step was accepted and a pause refused as "already paused".
+    const bool had_stopped = server->debugger_state.has_stopped;
+    server->debugger_state.has_stopped = true;
     if (server->command_callbacks[DAP_CMD_ATTACH] &&
         dap_server_execute_callback(server, DAP_CMD_ATTACH) < 0)
     {
+        server->debugger_state.has_stopped = had_stopped;
         response->success = false;
-        response->error_message = strdup("Attach failed");
+        response->error_message = strdup(server->refusal[0] ? server->refusal : "Attach failed");
         return 0;
     }
 
     server->attached = true;
-    server->debugger_state.has_stopped = true;
     server->debugger_state.current_thread_id = 1;
 
     // Create a proper JSON object instead of using strdup
@@ -3697,7 +3728,7 @@ int handle_restart(DAPServer *server, cJSON *args, DAPResponse *response)
     else
     {
         cJSON_Delete(body); // Must delete body as we're not passing it to set_response_error
-        set_response_error(response, "Restart command failed");
+        set_response_error(response, server->refusal[0] ? server->refusal : "Restart command failed");
     }
 
     // Note: Context resources will be cleaned up by cleanup_command_context
@@ -3842,7 +3873,8 @@ int handle_set_exception_breakpoints(DAPServer *server, cJSON *args, DAPResponse
                
     if (callback_result != 0)
     {    
-        set_response_error(response, "Breakpoint command callback failed");
+        set_response_error(response, server->refusal[0] ? server->refusal
+                                                        : "Breakpoint command callback failed");
         return -1;
     }
 

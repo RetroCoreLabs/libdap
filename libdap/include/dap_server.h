@@ -274,6 +274,7 @@ typedef struct {
     uint32_t* addresses;               /**< Array of instruction addresses */
     int* offsets;                      /**< Array of offsets from address */
     char** conditions;                 /**< Array of condition expressions */
+    char** hit_conditions;             /**< Array of hit conditions, NULL entries where none */
 } InstructionBreakpointCommandContext;
 
 /**
@@ -712,6 +713,15 @@ struct DAPServer
     DAPTransport *transport; /**< Transport instance */
     bool is_running;         /**< Indicates if the servers transport layer is active */
     bool is_initialized;     /**< Indicates if the server is initialized */
+    bool initialize_answered; /**< The response to the client's initialize is sent: events may follow.
+                                   DAP allows no event before it. Reset for every client. */
+    bool entry_stop_pending; /**< Send a stopped event with reason "entry" after the response to the
+                                  request being handled (a launch or a restart with stopOnEntry) */
+    bool stopped_event_sent; /**< The callback being run has sent a stopped event itself */
+    bool hide_exception_filters; /**< Offer no exception filters: the implementation stops at none */
+    /** Why the callback being run refuses, shown to the client as the error message of the response.
+     *  Emptied before every callback; set with dap_server_refuse(). */
+    char refusal[256];
     bool attached;           /**< Indicates if the debugger is attached to target */
     char radix_argument[16]; /**< The "radix" argument of the last launch or attach, "" when absent */
     /** Writes a whole number of a frame name (the offset from the routine entry and the address) in the
@@ -843,6 +853,14 @@ int dap_server_stop(DAPServer *server);
  * @return 0 on success, -1 when the server or its transport is not started
  */
 int dap_server_end_client(DAPServer *server);
+
+/**
+ * @brief Refuse the request being handled, from its implementation callback, with a reason the user reads
+ * @param server Server instance
+ * @param reason Plain text, one sentence
+ * @return -1, so that a callback can write: return dap_server_refuse(server, "...");
+ */
+int dap_server_refuse(DAPServer *server, const char *reason);
 
 /**
  * @brief Handle an incoming DAP request string

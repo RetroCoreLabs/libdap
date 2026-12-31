@@ -64,6 +64,7 @@ int dap_server_init(DAPServer *server, const DAPServerConfig *config)
 
     memcpy(&server->config, config, sizeof(DAPServerConfig));
     server->is_initialized = false; // Will be set to true after receiving initialize request
+    server->initialize_answered = false; // Will be set when the response to it is sent
     server->is_running = true; // Will be set to false when the transport layer is stopped
     server->attached = false;
     // server->paused = false;
@@ -180,6 +181,15 @@ int dap_server_end_client(DAPServer *server)
     }
     server->is_running = true;
     return 0;
+}
+
+int dap_server_refuse(DAPServer *server, const char *reason)
+{
+    if (server && reason)
+    {
+        snprintf(server->refusal, sizeof(server->refusal), "%s", reason);
+    }
+    return -1;
 }
 
 /**
@@ -666,6 +676,8 @@ int dap_server_handle_command(DAPServer *server, DAPCommandType command,
  * @param request JSON request string
  * @return int 0 on success, -1 on error
  */
+static void dap_server_send_welcome_message(DAPServer *server);
+
 int dap_server_handle_request(DAPServer *server, const char *request)
 {
     if (!server || !request)
@@ -722,6 +734,7 @@ int dap_server_handle_request(DAPServer *server, const char *request)
         // If this was an initialize request and it was successful, send the 'initialized' event
         if (command == DAP_CMD_INITIALIZE && response.success)
         {
+            server->initialize_answered = true; // from here on events may be sent
             cJSON *event_body = cJSON_CreateObject();
             if (event_body)
             {
@@ -735,6 +748,9 @@ int dap_server_handle_request(DAPServer *server, const char *request)
                 // dap_server_send_thread_event(server, "started", 1);
                 // dap_server_send_process_event(server, "nd100x DAP", 1, true, "launch");
             }
+            // Send a welcome message to the client. Not when it connects: no event may come before
+            // the response to initialize.
+            dap_server_send_welcome_message(server);
         }
     } else {
         // If the command failed, send an error response carrying the handler's
@@ -742,6 +758,16 @@ int dap_server_handle_request(DAPServer *server, const char *request)
         // saw an opaque success=false, rendered as "Unknown error").
         dap_server_send_error_response(server, command, response.sequence, request_seq,
                                        response.error_message);
+    }
+
+    // The stop at the entry of a launched program: once, and after the response
+    if (server->entry_stop_pending)
+    {
+        server->entry_stop_pending = false;
+        if (result >= 0 && response.success)
+        {
+            dap_server_send_stopped_event(server, "entry", "Stopped at program entry");
+        }
     }
 
     // Clean up response
@@ -788,6 +814,14 @@ int dap_server_send_event(DAPServer *server, const char *event_type, cJSON *body
         return -1;
     }
 
+    // No event may be sent before the response to initialize: there is nobody yet to send it to
+    if (!server->initialize_answered)
+    {
+        cJSON_Delete(body);
+        dap_error_set(DAP_ERROR_TRANSPORT, "No client has initialized");
+        return -1;
+    }
+
     // Create event object
     cJSON *event = cJSON_CreateObject();
     if (!event)
@@ -822,7 +856,11 @@ int dap_server_send_event(DAPServer *server, const char *event_type, cJSON *body
         return -1;
     }
 
-    if (dap_transport_send(server->transport, event_str) < 0)
+    // Only output may be left out when the client does not read; every other event must arrive
+    const int sent = strcmp(event_type, "output") == 0
+                         ? dap_transport_send_output(server->transport, event_str)
+                         : dap_transport_send(server->transport, event_str);
+    if (sent < 0)
     {
         dap_error_set(DAP_ERROR_TRANSPORT, "Failed to send event");
         free(event_str);
@@ -1120,8 +1158,32 @@ int dap_server_run(DAPServer *server)
             return 0;
         }
 
-        // Send a welcome message to the client
-        dap_server_send_welcome_message(server);
+        // A new client: its session starts with its own initialize and configurationDone
+        server->is_initialized = false;
+        server->initialize_answered = false;
+        server->entry_stop_pending = false;
+        server->debugger_state.configuration_done = false;
+    }
+
+    // Output that was left out because the client did not read is told of when it reads again
+    unsigned long left_out = dap_transport_take_left_out(server->transport);
+    if (left_out > 0)
+    {
+        char note[96];
+        snprintf(note, sizeof(note), "%lu output messages left out: the client did not read them\n", left_out);
+        dap_server_send_output_category(server, DAP_OUTPUT_IMPORTANT, note);
+    }
+
+    // A client that sends requests and does not read the answers gets no more of them handled until
+    // it does: the queue to it stays bounded and no answer is left out.
+    if (dap_transport_has_failed(server->transport))
+    {
+        server->is_running = false; // the client is gone
+        return 0;
+    }
+    if (dap_transport_is_full(server->transport))
+    {
+        return 0;
     }
 
     // Try to receive a message from the client and process it
@@ -1146,7 +1208,7 @@ int dap_server_run(DAPServer *server)
 
     // Check if the CPU has events to process (use callback if provided)
     DAPCommandCallback check_cpu_event = server->command_callbacks[DAP_CHECK_CPU_EVENTS];
-    if (check_cpu_event)
+    if (check_cpu_event && server->initialize_answered)
     {
         check_cpu_event(server);
     }
@@ -1378,7 +1440,11 @@ int dap_server_send_stopped_event_ex(DAPServer *server, const char *reason,
         }
 
         // Send the event
-        dap_server_send_event(server, "stopped", event_body);
+        if (dap_server_send_event(server, "stopped", event_body) != 0)
+        {
+            return -1; // the caller keeps its stop and tells of it later
+        }
+        server->stopped_event_sent = true;
 
         return 0;
     }
