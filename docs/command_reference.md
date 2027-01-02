@@ -260,6 +260,10 @@ instruction (I-space, via the PT field of the PCR) or accessing data
 The `disassemble` command defaults to I-space (since instructions are
 always fetched from I-space), but accepts all prefixes for inspection.
 
+**Numbers:** `0x7326` and `7326H` are hex, `71446B` and `071446` octal, `71446D` and `D71446`
+decimal. A number with no mark is decimal, the rule of the Debug Adapter Protocol for an address
+that a user types. After `0x` the letters B and D are digits.
+
 The same encoding is accepted by `writeMemory`. Data breakpoints
 (`setDataBreakpoints`) use a similar scheme on `dataId`: prefix
 `I:`/`D:`/`P:`/`V:` + octal address + optional `@PIL` suffix.

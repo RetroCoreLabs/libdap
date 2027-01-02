@@ -64,34 +64,6 @@ char *base64_encode(const uint8_t *data, size_t len)
     return output;
 }
 
-/// @brief Convert a string to a uint32_t. Supports hex, octal, and decimal.
-/// @param str 
-/// @return 
-uint32_t string_to_uint32(const char *str)
-{
-    if (!str) {
-        return 0;
-    }
-
-    // Skip leading whitespace
-    while (*str && isspace(*str)) {
-        str++;
-    }
-
-    // Check for hex prefix
-    if (strncmp(str, "0x", 2) == 0) {
-        return strtoul(str, NULL, 16);
-    }
-
-    // Check for octal (6 chars long and starts with 0 or 1)
-    if (strlen(str) == 6 && (str[0] == '0' || str[0] == '1')) {
-        return strtoul(str, NULL, 8);
-    }
-
-    // Default to decimal
-    return strtoul(str, NULL, 10);
-}
-
 // Forward declarations for helper functions
 void free_breakpoints_array(const DAPBreakpoint *breakpoints, int count);
 void free_filter_arrays(const char **filter_ids, const char **filter_conditions, int count);
@@ -195,55 +167,6 @@ int dap_server_set_capability(DAPCapabilityID capability_id, bool supported)
         return 0;
     }
     return -1;
-}
-
-/**
- * @brief Parse address-space prefix and @PIL suffix from a memoryReference string.
- *
- * Accepted forms: "[prefix:]address[@pil]"
- * Prefixes: phys:/P:, ispace:/I:, dspace:/D:, virt:/V: (default: virtual)
- * Suffix: @N (N=0-15, default: -1 = current PIL)
- *
- * @param input        The raw memoryReference string (not modified)
- * @param addr_space   Output: parsed address space enum
- * @param pil          Output: parsed PIL (-1 if not specified)
- * @param addr_out     Output: parsed numeric address
- * @return 0 on success, -1 on parse error
- */
-static int parse_memory_reference(const char *input,
-                                  DAPDataBreakpointAddressSpace *addr_space,
-                                  int8_t *pil,
-                                  uint32_t *addr_out)
-{
-    *addr_space = DAP_DATA_BP_ADDR_VIRTUAL;
-    *pil = -1;
-
-    const char *s = input;
-
-    // Parse prefix
-    if (strncmp(s, "phys:", 5) == 0)        { s += 5; *addr_space = DAP_DATA_BP_ADDR_PHYSICAL; }
-    else if (strncmp(s, "P:", 2) == 0)      { s += 2; *addr_space = DAP_DATA_BP_ADDR_PHYSICAL; }
-    else if (strncmp(s, "ispace:", 7) == 0)  { s += 7; *addr_space = DAP_DATA_BP_ADDR_ISPACE; }
-    else if (strncmp(s, "I:", 2) == 0)      { s += 2; *addr_space = DAP_DATA_BP_ADDR_ISPACE; }
-    else if (strncmp(s, "dspace:", 7) == 0)  { s += 7; *addr_space = DAP_DATA_BP_ADDR_DSPACE; }
-    else if (strncmp(s, "D:", 2) == 0)      { s += 2; *addr_space = DAP_DATA_BP_ADDR_DSPACE; }
-    else if (strncmp(s, "virt:", 5) == 0)    { s += 5; }
-    else if (strncmp(s, "V:", 2) == 0)      { s += 2; }
-
-    // Parse address, stopping at @ if present
-    char *endptr = NULL;
-    *addr_out = (uint32_t)strtoul(s, &endptr, 0);
-    if (endptr == s) return -1;
-
-    // Parse optional @PIL suffix
-    if (endptr && *endptr == '@') {
-        int p = atoi(endptr + 1);
-        if (p >= 0 && p <= 15) *pil = (int8_t)p;
-    } else if (endptr && *endptr != '\0') {
-        return -1;  // unexpected trailing chars
-    }
-
-    return 0;
 }
 
 static int dap_server_execute_callback(DAPServer *server, DAPCommandType cmd)
@@ -892,7 +815,12 @@ int handle_set_instruction_breakpoints(DAPServer *server, cJSON *args, DAPRespon
         cJSON *ref = cJSON_GetObjectItem(bp, "instructionReference");
         if (ref && cJSON_IsString(ref))
         {
-            addresses[i] = (uint32_t)strtoul(ref->valuestring, NULL, 0);
+            /* what comes after the number, such as "@1", is not read here and was always let pass */
+            const char *const text = ref->valuestring;
+            if (dap_parse_number(text, strcspn(text, "@"), 10, &addresses[i]) != 0)
+            {
+                addresses[i] = (uint32_t)strtoul(text, NULL, 0);
+            }
         }
 
         // Optional: offset
@@ -1382,7 +1310,7 @@ int handle_disassemble(DAPServer *server, cJSON *args, DAPResponse *response)
     DAPDataBreakpointAddressSpace as_d;
     int8_t pil_d;
     uint32_t addr_d;
-    if (parse_memory_reference(memory_reference->valuestring, &as_d, &pil_d, &addr_d) < 0)
+    if (dap_parse_memory_reference(memory_reference->valuestring, &as_d, &pil_d, &addr_d) < 0)
     {
         set_response_error(response, "Invalid memory reference format");
         return -1;
@@ -1726,7 +1654,7 @@ int handle_read_memory(DAPServer *server, cJSON *args, DAPResponse *response)
     DAPDataBreakpointAddressSpace as;
     int8_t pil;
     uint32_t addr;
-    if (parse_memory_reference(memory_reference->valuestring, &as, &pil, &addr) < 0)
+    if (dap_parse_memory_reference(memory_reference->valuestring, &as, &pil, &addr) < 0)
     {
         set_response_error(response, "Invalid memory reference format");
         return -1;
@@ -1848,7 +1776,7 @@ int handle_write_memory(DAPServer *server, cJSON *args, DAPResponse *response)
     DAPDataBreakpointAddressSpace as_w;
     int8_t pil_w;
     uint32_t addr_w;
-    if (parse_memory_reference(memory_reference->valuestring, &as_w, &pil_w, &addr_w) < 0)
+    if (dap_parse_memory_reference(memory_reference->valuestring, &as_w, &pil_w, &addr_w) < 0)
     {
         set_response_error(response, "Invalid memory reference format");
         return -1;

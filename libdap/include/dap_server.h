@@ -863,6 +863,43 @@ int dap_server_end_client(DAPServer *server);
 int dap_server_refuse(DAPServer *server, const char *reason);
 
 /**
+ * @brief Read a whole number that a client sent as text
+ *
+ * 0x1F and 1FH are hex, 17B and 017 octal, 15D and D15 decimal. In hex with 0x in front B and D are
+ * digits. Spaces around the number do not matter.
+ *
+ * @param text The text
+ * @param length How many characters of it to read
+ * @param bare_base The base of a number with no mark: 10 for what a user types, by the rule of the
+ *        protocol; 8 for a text of the adapter's own that holds octal numbers
+ * @param out Receives the number
+ * @return 0, or -1 when it is not a number or needs more than 32 bits
+ */
+int dap_parse_number(const char *text, size_t length, unsigned bare_base, uint32_t *out);
+
+/**
+ * @brief Take the name of an address space off the front of a text
+ *
+ * phys: and P:, ispace: and I:, dspace: and D:, virt: and V:.
+ *
+ * @param text The text
+ * @param space Receives the space; DAP_DATA_BP_ADDR_VIRTUAL when none is named
+ * @return What comes after the name; the text itself when there is none
+ */
+const char *dap_take_address_space(const char *text, DAPDataBreakpointAddressSpace *space);
+
+/**
+ * @brief Read a memory reference: [space:]address[@level]
+ * @param text The reference; the number in any form of dap_parse_number, with no mark decimal
+ * @param space Receives the address space
+ * @param pil Receives the level 0 to 15, or -1 when none is given
+ * @param address Receives the address
+ * @return 0, or -1 when it cannot be read
+ */
+int dap_parse_memory_reference(const char *text, DAPDataBreakpointAddressSpace *space, int8_t *pil,
+                               uint32_t *address);
+
+/**
  * @brief Handle an incoming DAP request string
  * @param server Server instance
  * @param request JSON request string

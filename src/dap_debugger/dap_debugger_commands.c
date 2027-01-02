@@ -1092,24 +1092,21 @@ int handle_read_memory_command(DAPClient* client, const char* args) {
     char* addr_str = strtok(args_copy, " ");
     char* count_str = strtok(NULL, " ");
 
-    // Extract numeric address (after prefix, before @PIL) for display
-    const char *num_str = addr_str;
-    if (strncmp(num_str, "phys:", 5) == 0) num_str += 5;
-    else if (strncmp(num_str, "P:", 2) == 0) num_str += 2;
-    else if (strncmp(num_str, "ispace:", 7) == 0) num_str += 7;
-    else if (strncmp(num_str, "I:", 2) == 0) num_str += 2;
-    else if (strncmp(num_str, "dspace:", 7) == 0) num_str += 7;
-    else if (strncmp(num_str, "D:", 2) == 0) num_str += 2;
-    else if (strncmp(num_str, "virt:", 5) == 0) num_str += 5;
-    else if (strncmp(num_str, "V:", 2) == 0) num_str += 2;
-
-    uint32_t address = (uint32_t)strtoul(num_str, NULL, 0);
+    // The numeric address, for display
+    DAPDataBreakpointAddressSpace shown_space;
+    int8_t shown_pil;
+    uint32_t address = 0;
+    if (dap_parse_memory_reference(addr_str, &shown_space, &shown_pil, &address) != 0) {
+        printf("Error: cannot read the address '%s'\n", addr_str);
+        free(args_copy);
+        return 0;
+    }
     int count = count_str ? atoi(count_str) : 16;
     if (count <= 0) count = 16;
     if (count > 512) count = 512;
 
     // Pass the full address string (with prefix + @PIL) as memoryReference.
-    // The server's parse_memory_reference handles prefix and @PIL parsing.
+    // The server's dap_parse_memory_reference handles prefix and @PIL parsing.
     DAPReadMemoryResult result = {0};
     int error = dap_client_read_memory_str(client, addr_str, 0, count, &result);
 
@@ -1471,8 +1468,12 @@ int handle_watch_command(DAPClient* client, const char* args) {
         return 0;
     }
 
-    // Parse address (octal by default for ND-100)
-    uint32_t address = (uint32_t)strtoul(addr_str, NULL, 0);
+    uint32_t address = 0;
+    if (dap_parse_number(addr_str, strlen(addr_str), 10, &address) != 0) {
+        printf("Error: cannot read the address '%s'\n", addr_str);
+        free(args_copy);
+        return 0;
+    }
 
     // Parse access type (default: write)
     DAPDataBreakpointAccessType access = DAP_DATA_BP_ACCESS_WRITE;

@@ -926,7 +926,7 @@ int dap_client_disassemble(DAPClient* client, uint32_t memory_reference, uint32_
 // ---------------------------------------------------------------------------
 // String-based memory/disassemble variants.
 // Pass memoryReference as a raw string so prefix + @PIL encoding reaches
-// the server intact (the server's parse_memory_reference handles it).
+// the server intact (the server's dap_parse_memory_reference handles it).
 // ---------------------------------------------------------------------------
 
 int dap_client_read_memory_str(DAPClient* client, const char *memory_ref,
